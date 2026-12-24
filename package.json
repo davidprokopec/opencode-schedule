@@ -1,6 +1,6 @@
 {
   "name": "opencode-schedule",
-  "version": "0.5.1",
+  "version": "0.6.0",
   "description": "Schedule a prompt in OpenCode: /schedule 1hour implement this",
   "license": "MIT",
   "type": "module",
@@ -14,12 +14,11 @@
     ".": "./src/server/index.ts",
     "./server": "./src/server/index.ts",
     "./tui": "./src/tui/index.ts",
-    "./gui-experimental": "./dist/gui-experimental.cjs",
+    "./gui-experimental": "./src/gui/plugin.toml",
     "./rpc": "./src/shared/rpc.ts"
   },
   "files": [
     "src",
-    "dist",
     "README.md",
     "LICENSE"
   ],
@@ -37,28 +36,26 @@
   "scripts": {
     "check": "bun run typecheck && bun run lint && bun test && bun run build",
     "prepublishOnly": "bun run check",
-    "build": "vite build",
-    "lint": "biome check src test vite.config.ts",
-    "lint:fix": "biome check --write src test vite.config.ts",
+    "build": "tsc --noEmit -p src/gui/tsconfig.json",
+    "lint": "biome check src test",
+    "lint:fix": "biome check --write src test",
     "typecheck": "tsc --noEmit",
     "test": "bun test"
   },
   "dependencies": {
-    "@opencode/plugin": "2.2.0",
-    "@opencode/schema": "2.2.0",
-    "@opentui/core": "0.7.0",
-    "@opentui/solid": "0.7.0",
-    "effect": "4.0.1",
-    "solid-js": "1.9.12"
+    "@opencode/plugin": "2.6.5",
+    "@opencode/schema": "2.6.5",
+    "@opentui/core": "0.9.18",
+    "@opentui/solid": "0.9.18",
+    "effect": "4.1.0",
+    "solid-js": "1.9.17"
   },
   "devDependencies": {
     "@biomejs/biome": "2.6.6",
-    "@opencode/theme": "2.2.5",
-    "@opentui/keymap": "0.7.0",
+    "@opencode/theme": "2.6.5",
+    "@opentui/keymap": "0.9.18",
     "@types/bun": "1.4.4",
     "@types/node": "26.6.6",
-    "typescript": "7.0.2",
-    "vite": "8.3.6",
-    "vite-plugin-solid": "2.11.15"
+    "typescript": "7.0.2"
   }
 }

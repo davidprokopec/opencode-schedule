@@ -47,15 +47,15 @@ jobs:
       - name: Test
         run: bun test
 
-      - name: Build GUI
+      - name: Typecheck Rune GUI
         run: bun run build
 
       - name: Check package contents
         run: |
           npm pack --dry-run --json | node -e '
             const [pack] = JSON.parse(require("node:fs").readFileSync(0, "utf8"));
-            if (!pack.files.some(file => file.path === "dist/gui-experimental.cjs")) {
-              throw new Error("GUI bundle missing from package");
+            if (!pack.files.some(file => file.path === "src/gui/plugin.toml")) {
+              throw new Error("Rune manifest missing from package");
             }
-            console.log(pack.filename + ": GUI bundle included (" + pack.files.length + " files)");
+            console.log(pack.filename + ": Rune manifest included (" + pack.files.length + " files)");
           '

@@ -1,0 +1,7 @@
+id = "opencode2-waits"
+name = "Schedules"
+version = "0.6.0"
+contract = "1.22"
+description = "Schedule prompts for later delivery."
+entry = "index.ts"
+capabilities = ["server-rpc"]
