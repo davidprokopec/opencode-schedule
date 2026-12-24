@@ -17,7 +17,8 @@ const eexist = (path: string): NodeJS.ErrnoException =>
 
 /** An in-memory `Store.FileSystem` fake over a `Map<string, string>`, honouring
  * the same contract as `src/shared/node.ts`: `writeNew` is an exclusive create,
- * `claim` is an idempotent unlink that never rejects for a missing file, and
+ * `claim` takes the file away for exactly one caller and returns `false`
+ * rather than rejecting for a missing file, and
  * `remove` rejects when the file is already gone (like a bare `rm`). */
 const makeMemoryFileSystem = (
   seed: Record<string, string> = {},

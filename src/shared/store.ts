@@ -131,7 +131,7 @@ export interface FileSystem {
   readonly writeNew: (path: string, contents: string) => Promise<void>
   readonly writeOver: (path: string, contents: string) => Promise<void>
   readonly remove: (path: string) => Promise<void>
-  /** `true` when this call unlinked the file, `false` when it was already gone. */
+  /** `true` when this call took the file away, `false` when it was already gone. */
   readonly claim: (path: string) => Promise<boolean>
 }
 
@@ -145,7 +145,8 @@ export interface Interface {
    *
    * `true` means this call removed the file and so owns the wait; `false`
    * means it was already gone, because another process claimed it first or it
-   * never existed. Unlink is atomic, so exactly one racer can get `true`.
+   * never existed. The real filesystem renames the record away atomically, so
+   * exactly one racer can get `true`.
    */
   readonly claim: (id: WaitID) => Effect.Effect<boolean, StoreError>
 }

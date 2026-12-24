@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto"
 import { mkdir, readdir, readFile, rename, rm, unlink, writeFile } from "node:fs/promises"
 import { join } from "node:path"
 import type { FileSystem } from "./store.ts"
@@ -29,20 +30,26 @@ export const fileSystem: FileSystem = {
   remove: async (path) => {
     await rm(path)
   },
-  // `unlink` rather than `rm`: `rm` checks that the path exists and then
-  // swallows an ENOENT from the removal itself, so two concurrent calls both
-  // report success and both would deliver. A bare unlink is one syscall, and
-  // exactly one racer can win it.
+  // Renamed to a name only this caller knows, rather than unlinked: under
+  // Bun and Node alike, concurrent `unlink` calls on one path were observed to
+  // resolve successfully for several racers, so every supervisor armed for a
+  // wait delivered it. `rename` of a single source is atomic, so exactly one
+  // racer moves the file and the rest get ENOENT. The temporary name does not
+  // end in `.json`, so `list` and id allocation never see it.
   claim: async (path) => {
+    const temporary = `${path}.${randomUUID()}.claim`
     try {
-      await unlink(path)
-      return true
+      await rename(path, temporary)
     } catch (cause) {
-      // ENOENT means someone else unlinked it first, which is a lost race
+      // ENOENT means someone else claimed it first, which is a lost race
       // rather than a failure.
       if (isMissing(cause)) return false
       throw cause
     }
+    // Ownership is already settled; a leftover temporary file is inert, so a
+    // failed cleanup must not turn this win into a lost wait.
+    await unlink(temporary).catch(() => undefined)
+    return true
   },
 }
 
