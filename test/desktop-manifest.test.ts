@@ -3,6 +3,12 @@ import { join } from "node:path"
 import { Host } from "@opencode/plugin/host"
 import manifest from "../src/gui/plugin.toml"
 
+test("registry installs use the host's OpenTUI without installing its native packages", async () => {
+  const pkg = await Bun.file(join(import.meta.dir, "..", "package.json")).json()
+  expect(pkg.dependencies).not.toHaveProperty("@opentui/core")
+  expect(pkg.dependencies).not.toHaveProperty("@opentui/solid")
+})
+
 test("the desktop host resolves the packaged Rune manifest and its entry point", async () => {
   const directory = join(import.meta.dir, "..")
   const { gui, guiError } = Host.resolve({ directory })
