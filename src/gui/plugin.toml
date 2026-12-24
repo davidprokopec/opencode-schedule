@@ -1,6 +1,6 @@
 id = "opencode2-waits"
 name = "Schedules"
-version = "0.6.0"
+version = "0.6.1"
 contract = "1.22"
 description = "Schedule prompts for later delivery."
 entry = "index.ts"
