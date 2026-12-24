@@ -2,19 +2,9 @@ import { Rpc } from "@opencode/plugin/rpc"
 import { Schema } from "effect"
 
 /**
- * Typed RPC the server half exposes to clients that cannot run the TUI's
- * slash commands, such as the desktop app's Waits panel.
- *
- * Shared by the server and the GUI bundle, so it may only import modules the
- * desktop app provides to both: `effect` and `@opencode/plugin/rpc`. Every
- * method is scoped to the session the caller names; the server never returns
- * or cancels another session's waits.
- */
-
-/**
- * Same shape as `Session.ID` from `@opencode/schema/session`, redeclared here
- * because that module is not provided to GUI bundles. The shared `SessionID`
- * brand keeps decoded values assignable to `Session.ID` on the server.
+ * The server validates calls from the Rune panel and other RPC clients.
+ * Every method is scoped to the session the caller names. The shared
+ * `SessionID` brand keeps decoded values assignable to `Session.ID`.
  */
 const SessionID = Schema.String.check(Schema.isStartingWith("ses")).pipe(Schema.brand("SessionID"))
 
