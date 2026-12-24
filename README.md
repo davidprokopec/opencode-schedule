@@ -35,8 +35,8 @@ opencode plugin add opencode-schedule
 ```
 
 Or add the package to `plugins` in `opencode.json(c)`. One entry loads the
-server and TUI parts. Desktop loads the experimental GUI part from the global
-configuration:
+server and TUI parts. OpenCode Desktop (Rune) loads the native panel from
+the same global configuration:
 
 ```jsonc
 // ~/.config/opencode/opencode.json(c)
@@ -69,8 +69,8 @@ With options:
 
 ### Compatibility
 
-This release is built and verified against the released
-`@opencode/plugin@2.2.0` API and OpenCode `2.2.0` (OpenTUI `0.7.0`, Effect `4.0.1`).
+This release targets OpenCode `2.6.7` and its Rune Desktop plugin API
+(`@opencode/plugin@2.6.7`, OpenTUI `0.9.19`, Effect `4.1.0`).
 
 Releases are published to npm `latest`, so the plain package name installs
 the current stable version.
@@ -80,24 +80,19 @@ the current stable version.
 The TUI sidebar shows pending prompts in an expanded Schedules section. Click
 its header to collapse or expand it; click a schedule to open its actions.
 
-### Desktop (experimental)
+### Desktop (Rune)
 
-Open a session and click **Schedules** in the side-panel toolbar, or choose
-**Schedules** from the side panel's **+ / New tab** launcher. You can also
-choose **Open Schedules** in the command palette or use `/schedule-list`.
+Enable **Schedules** when Desktop asks for permission to call server plugin
+RPC methods. In a session, select **+** in the right panel and choose
+**Schedules**. You can also choose **Open Schedules** in the command
+palette or use `/schedule-list`.
 Schedule a prompt with a delay, view pending schedules and their countdowns,
 or cancel one or all schedules in the current session. `/schedule` and
 `/schedule-cancel` also run locally without a model call.
 
-The GUI API is experimental and targets OpenCode Desktop 2.2.0. Browser/web-app
-plugin loading has not been verified. The Desktop panel currently supports
+Browser/web-app plugin loading has not been verified. The Desktop panel supports
 scheduling, listing and cancellation; the TUI's edit, reschedule and send-now
 actions are not part of this GUI version.
-
-OpenCode 2.2.0 may show both server fallback and GUI entries in slash
-suggestions. Typing `/schedule`, `/schedule-list` or `/schedule-cancel` and submitting
-directly uses the local GUI handler; the server entries remain available for
-clients without GUI support.
 
 ### Slash commands
 
@@ -187,16 +182,16 @@ src/
   shared/  # contracts, durations and server/TUI persistence
 ```
 
-Package exports select each surface; the GUI bundle imports only its shared
-RPC contract, not filesystem or timer implementations.
+Package exports select each surface. Rune loads `src/gui/plugin.toml` through
+the `./gui-experimental` export. Only the server runs timers.
 
 ```sh
 bun install
-bun run check   # typecheck + lint + test + GUI bundle build
+bun run check   # typecheck, lint, test and check the Rune entry point
 ```
 
-To run it against a local checkout, install dependencies and build the GUI
-bundle first, then configure the package directory:
+To run it against a local checkout, install dependencies first, then configure
+the package directory:
 
 ```jsonc
 {
@@ -204,8 +199,8 @@ bundle first, then configure the package directory:
 }
 ```
 
-OpenCode does not install dependencies or build the GUI for local plugin
-paths. Rebuild with `bun run build` after changing GUI code.
+Rune loads the GUI source directly. `bun run build` checks it against the
+desktop plugin declarations without emitting a bundle.
 
 ## License
 

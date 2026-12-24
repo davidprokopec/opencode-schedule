@@ -22,7 +22,7 @@
   "include": [
     "src/**/*.ts",
     "src/**/*.tsx",
-    "test/**/*.ts",
-    "vite.config.ts"
-  ]
+    "test/**/*.ts"
+  ],
+  "exclude": ["src/gui"]
 }
