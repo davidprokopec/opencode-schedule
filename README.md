@@ -4,8 +4,8 @@
 [![npm](https://img.shields.io/npm/v/opencode-schedule)](https://www.npmjs.com/package/opencode-schedule)
 [![license](https://img.shields.io/npm/l/opencode-schedule)](LICENSE)
 
-Defer a prompt in [OpenCode V2](https://opencode.ai/v2/docs/). Say what you want
-and when you want it, and OpenCode sends it to itself later.
+Schedule a prompt for later in [OpenCode](https://opencode.ai/docs/). Use a
+slash command in the terminal or the **Schedules** panel in Rune Desktop.
 
 ```
 /schedule 1hour implement this
@@ -13,8 +13,8 @@ and when you want it, and OpenCode sends it to itself later.
 /schedule 2h30m check whether the deploy settled
 ```
 
-`/schedule` returns straight away. Nothing runs, no context is held open, and no
-tokens are burned while the timer is pending. When the delay elapses the plugin
+In the terminal and Rune, scheduling doesn't call a model or use tokens while
+you wait. When the delay elapses, the plugin
 submits the prompt text into the same session as an ordinary user prompt, and
 OpenCode acts on it exactly as if you had typed it yourself.
 
@@ -28,27 +28,43 @@ plugin identity are retained, so OpenCode may still list the internal ID as
 
 ## Install
 
-Install globally with OpenCode's plugin manager:
+Add `"opencode-schedule"` to the `plugins` array in your global
+`~/.config/opencode/opencode.jsonc` or `opencode.json`. Keep any other
+plugins you already have.
+
+```json
+{
+  "plugins": ["opencode-schedule"]
+}
+```
+
+OpenCode installs the package from npm. This one entry enables the server,
+terminal UI (TUI), and Rune panel. You don't need a local checkout, a separate
+`npm install`, or an entry in `cli.json`.
+
+Alternatively, let OpenCode add the entry for you:
 
 ```sh
 opencode plugin add opencode-schedule
 ```
 
-Or add the package to `plugins` in `opencode.json(c)`. One entry loads the
-server and TUI parts. OpenCode Desktop (Rune) loads the native panel from
-the same global configuration:
+**Try it:** In an open session, run `/schedule 10m review the latest changes`,
+then `/schedule-list`. If the ID is `w1`, cancel it with `/schedule-cancel w1`.
 
-```jsonc
-// ~/.config/opencode/opencode.json(c)
-{
-  "plugins": ["opencode-schedule"],
-}
-```
+### Upgrading from 0.6.0
 
-No separate entry in `cli.json` is needed. The server owns the timers,
-so closing the TUI or Desktop window does not cancel pending schedules.
+If installation failed with `Unsupported engine`, use **0.6.1 or later**.
+The plugin now uses OpenCode's built-in OpenTUI, so you can leave
+`engine-strict` enabled. If you pinned `"opencode-schedule@0.6.0"` or used
+a local preview path, replace that entry with `"opencode-schedule@0.6.1"`
+instead of adding a second entry. For an unpinned installation, run
+`opencode plugin update opencode-schedule`.
 
-With options:
+### Delivery options
+
+By default, a scheduled prompt waits for the current turn to finish.
+To send it into a running turn instead, replace the package string with
+this entry:
 
 ```jsonc
 {
@@ -56,7 +72,7 @@ With options:
     {
       "package": "opencode-schedule",
       "options": {
-        "delivery": "queue",
+        "delivery": "steer",
       },
     },
   ],
@@ -69,8 +85,8 @@ With options:
 
 ### Compatibility
 
-This release targets OpenCode `2.6.7` and its Rune Desktop plugin API
-(`@opencode/plugin@2.6.7`, OpenTUI `0.9.19`, Effect `4.1.0`).
+Tested with OpenCode `2.6.7`. The desktop panel requires Rune Desktop.
+Browser support has not been verified.
 
 Releases are published to npm `latest`, so the plain package name installs
 the current stable version.
@@ -82,17 +98,17 @@ its header to collapse or expand it; click a schedule to open its actions.
 
 ### Desktop (Rune)
 
-Enable **Schedules** when Desktop asks for permission to call server plugin
-RPC methods. In a session, select **+** in the right panel and choose
-**Schedules**. You can also choose **Open Schedules** in the command
-palette or use `/schedule-list`.
-Schedule a prompt with a delay, view pending schedules and their countdowns,
-or cancel one or all schedules in the current session. `/schedule` and
-`/schedule-cancel` also run locally without a model call.
+1. In a session, select **+** in the right panel and choose **Schedules**.
+   If prompted, allow **Schedules** to call server plugin RPC methods.
+2. Enter a delay in **Send after** (for example, `30m`), fill in **Prompt**,
+   and select **Schedule prompt**.
+3. Check **Upcoming** for the countdown. Select **Delete** on a schedule
+   to cancel it. **Delete all schedules** appears when there is more than
+   one pending prompt in the session.
 
-Browser/web-app plugin loading has not been verified. The Desktop panel supports
-scheduling, listing and cancellation; the TUI's edit, reschedule and send-now
-actions are not part of this GUI version.
+The panel refreshes automatically. You can also open it with `/schedule-list`
+or **Open Schedules** in the command palette. Edit, reschedule, and send now
+are available only in the TUI.
 
 ### Slash commands
 
@@ -116,10 +132,10 @@ the prompt.
 | Form            | Meaning              |
 | --------------- | -------------------- |
 | `500ms`         | milliseconds         |
-| `60s`, `90 sec` | seconds              |
+| `60s`, `90sec`  | seconds              |
 | `5m`, `5min`    | minutes              |
 | `1h`, `1hour`   | hours                |
-| `3d`, `3 days`  | days                 |
+| `3d`, `3days`   | days                 |
 | `1w`            | weeks                |
 | `2h30m`         | compound             |
 | `1.5h`          | fractional           |
@@ -131,11 +147,10 @@ own, so `1h30` is rejected as ambiguous rather than guessed at. The maximum is
 
 ## Schedules survive restarts
 
-Each pending schedule is a JSON file under
-`$XDG_DATA_HOME/opencode-waits/waits/` (the legacy-compatible directory, with one file per
-wait, so the two halves never clobber each other's records). On startup the
-server half arms everything it finds, and fires anything already overdue
-immediately.
+Closing the terminal or Desktop window doesn't cancel schedules. The OpenCode
+server owns the timers and stores each pending prompt as a JSON file under
+`$XDG_DATA_HOME/opencode-waits/waits/`. If the server is stopped when a
+prompt is due, it submits the prompt when it next starts.
 
 Rate limits at fire time are OpenCode's job, not the plugin's: submitting the
 prompt succeeds even while limited, and OpenCode retries the model call itself
@@ -186,7 +201,7 @@ Package exports select each surface. Rune loads `src/gui/plugin.toml` through
 the `./gui-experimental` export. Only the server runs timers.
 
 ```sh
-bun install
+bun install --frozen-lockfile
 bun run check   # typecheck, lint, test and check the Rune entry point
 ```
 
