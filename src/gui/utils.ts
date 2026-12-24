@@ -53,7 +53,3 @@ export function createSessionScope() {
     },
   }
 }
-
-export function unwrapRpcOutput<T>(json: { output: T } | undefined): T | undefined {
-  return json?.output
-}

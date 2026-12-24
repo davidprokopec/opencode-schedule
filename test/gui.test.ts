@@ -1,76 +1,153 @@
 import { describe, expect, test } from "bun:test"
-import { type CommandSession, registerWaitCommands } from "../src/gui/commands"
+import type { Context, Command as GuiCommand, MountedSession } from "@opencode/plugin/gui"
+import { ensureSolidTransformPlugin } from "@opentui/solid/bun-plugin"
 import {
   createSessionScope,
   errorMessage,
   parseWaitArguments,
   remaining,
-  unwrapRpcOutput,
 } from "../src/gui/utils.ts"
 
+// Bun shares one module cache across test files. `@opencode/plugin/gui` pulls
+// in solid-js, and without OpenTUI's plugin Bun resolves its server build,
+// which then breaks the Solid sidebar tests that run later. Register the same
+// plugin those tests use before loading the GUI SDK (see sidebar.test.ts).
+ensureSolidTransformPlugin()
+const { Command } = await import("@opencode/plugin/gui")
+const { registerWaitCommands } = await import("../src/gui/commands.ts")
+
 function commandHarness() {
-  type Spec = Parameters<typeof registerWaitCommands>[0] extends (spec: infer S) => unknown
-    ? S
-    : never
-  const commands = new Map<string, Spec>()
-  const calls: Array<{ method: string; input: Record<string, string>; serverId: string }> = []
+  const commands = new Map<string, GuiCommand>()
+  const calls: string[] = []
   const notices: Array<{ title: string; description?: string; variant?: string }> = []
-  const opened: CommandSession[] = []
-  let session: CommandSession | undefined
-  let fail: unknown
-  let output: unknown = true
-  registerWaitCommands((command) => commands.set(command.id, command), {
-    current: () => session,
-    rpc: async (method, input, serverId) => {
-      calls.push({ method, input, serverId })
-      if (fail !== undefined) throw fail
-      return { ok: true, json: { output } }
+  const opened: string[] = []
+  const prompts: string[] = []
+  let current: MountedSession | undefined
+  let failSchedule: unknown
+  let failCancel = false
+  const session = (id: string) =>
+    ({
+      id,
+      key: `server\n${id}`,
+      prompt: (input: { text: string }) => prompts.push(input.text),
+      server: {
+        client: {
+          rpc: () => ({
+            list: async ({ sessionID }: { sessionID: string }) => {
+              calls.push(`list:${sessionID}`)
+              return []
+            },
+            schedule: async ({
+              sessionID,
+              duration,
+              prompt,
+            }: {
+              sessionID: string
+              duration: string
+              prompt: string
+            }) => {
+              calls.push(`schedule:${sessionID}:${duration}:${prompt}`)
+              if (failSchedule !== undefined) throw failSchedule
+              return {
+                id: "w1",
+                sessionID,
+                duration,
+                prompt,
+                createdAt: 1,
+                firesAt: 2,
+                attempts: 0,
+              }
+            },
+            cancel: async ({ sessionID, id }: { sessionID: string; id: string }) => {
+              calls.push(`cancel:${sessionID}:${id}`)
+              if (failCancel) throw new Error("server rejected cancel")
+              return true
+            },
+            cancelAll: async ({ sessionID }: { sessionID: string }) => {
+              calls.push(`cancelAll:${sessionID}`)
+              return 2
+            },
+          }),
+        },
+      },
+    }) as unknown as MountedSession
+  const ctx = {
+    id: "opencode2-waits",
+    t: (key: string) => key,
+    add: (registry: unknown, contribution: unknown) => {
+      if (registry === Command) {
+        const command =
+          typeof contribution === "function"
+            ? (contribution as () => GuiCommand)()
+            : (contribution as GuiCommand)
+        commands.set(command.id, command)
+      }
+      return () => {}
     },
-    open: (target) => opened.push(target),
-    toast: (notice) => notices.push(notice),
-  })
+    sessions: { current: () => current },
+    layout: { open: (key: string) => opened.push(key) },
+    toast: {
+      show: (notice: { title: string; description?: string; variant?: string }) => {
+        notices.push(notice)
+        return { dismiss: () => {} }
+      },
+    },
+  } as unknown as Context
+  registerWaitCommands(ctx)
   return {
     commands,
     calls,
     notices,
     opened,
-    setSession: (id?: string, serverId = "server-a") => {
-      session = id ? { id, serverId } : undefined
+    prompts,
+    setSession: (id?: string) => {
+      current = id ? session(id) : undefined
     },
-    setOutput: (value: unknown) => {
-      output = value
+    failSchedule: (cause: unknown = new Error("server rejected schedule")) => {
+      failSchedule = cause
     },
-    fail: (cause: unknown) => {
-      fail = cause
+    failCancel: () => {
+      failCancel = true
     },
   }
 }
 
-describe("native Rune schedules GUI", () => {
-  test("keeps countdown boundary behavior", () => {
-    expect(remaining(60_000, 0)).toBe("in 1m")
-    expect(remaining(3_600_000, 3)).toBe("in 1h")
-    expect(remaining(3_600_400, 0)).toBe("in 1h")
-    expect(remaining(3_601_000, 0)).toBe("in 1h")
-    expect(remaining(7_199_000, 0)).toBe("in 1h 59m")
-    expect(remaining(7_140_001, 0)).toBe("in 1h 59m")
-    expect(remaining(7_139_400, 0)).toBe("in 1h 58m")
-    expect(remaining(3_599_000, 0)).toBe("in 59m")
-    expect(remaining(119_400, 0)).toBe("in 1m")
-    expect(remaining(59_400, 0)).toBe("in 59s")
-    expect(remaining(0, 1_000)).toBe("in 0s")
-  })
-
-  test("parses duration and prompt and rejects missing parts", () => {
+describe("GUI wait helpers", () => {
+  test("parses the first word as delay and preserves the prompt", () => {
     expect(parseWaitArguments("  1hour  implement the fix carefully  ")).toEqual({
       duration: "1hour",
       prompt: "implement the fix carefully",
     })
+  })
+
+  test("rejects missing delay or prompt", () => {
     expect(parseWaitArguments("")).toBeUndefined()
     expect(parseWaitArguments("1hour")).toBeUndefined()
   })
 
-  test("extracts Error and plain RPC messages with a fallback", () => {
+  test("formats remaining time and clamps expired waits", () => {
+    expect(remaining(60_000, 0)).toBe("in 1m")
+    expect(remaining(3_600_000, 0)).toBe("in 1h")
+    expect(remaining(0, 1_000)).toBe("in 0s")
+  })
+
+  test("never overstates remaining time at minute and hour boundaries", () => {
+    // Exactly 1h, and a fresh 1h wait read a few ms (or a stale 400 ms) late.
+    expect(remaining(3_600_000, 0)).toBe("in 1h")
+    expect(remaining(3_600_000, 3)).toBe("in 1h")
+    expect(remaining(3_600_400, 0)).toBe("in 1h")
+    expect(remaining(3_601_000, 0)).toBe("in 1h")
+    // Just below 2h must not render a 60m remainder or round up to 2h.
+    expect(remaining(7_199_000, 0)).toBe("in 1h 59m")
+    expect(remaining(7_140_001, 0)).toBe("in 1h 59m")
+    expect(remaining(7_139_400, 0)).toBe("in 1h 58m")
+    // Just below 1h stays in minutes without a 60m value.
+    expect(remaining(3_599_000, 0)).toBe("in 59m")
+    expect(remaining(119_400, 0)).toBe("in 1m")
+    expect(remaining(59_400, 0)).toBe("in 59s")
+  })
+
+  test("reads messages from Error and plain typed RPC errors, else falls back", () => {
     expect(errorMessage(new Error("boom"), "fallback")).toBe("boom")
     expect(
       errorMessage(
@@ -85,12 +162,7 @@ describe("native Rune schedules GUI", () => {
     expect(errorMessage(undefined, "fallback")).toBe("fallback")
   })
 
-  test("unwraps desktop RpcAsync output envelope", () => {
-    expect(unwrapRpcOutput({ output: [{ id: "w1" }] })).toEqual([{ id: "w1" }])
-    expect(unwrapRpcOutput(undefined)).toBeUndefined()
-  })
-
-  test("registers native commands, aliases, and local RPC without prompt dispatch", async () => {
+  test("registers actual local palette/slash commands without submitting a session prompt", async () => {
     const harness = commandHarness()
     expect([...harness.commands.keys()].sort()).toEqual([
       "cancel",
@@ -117,65 +189,92 @@ describe("native Rune schedules GUI", () => {
       arguments: true,
     })
 
-    harness.setSession("ses-current", "server-b")
+    harness.setSession("ses-current")
     await harness.commands.get("wait")?.run("2hours  send the summary back")
-    expect(harness.calls[0]).toEqual({
-      method: "schedule",
-      input: { sessionID: "ses-current", duration: "2hours", prompt: "send the summary back" },
-      serverId: "server-b",
-    })
+    expect(harness.calls).toEqual(["schedule:ses-current:2hours:send the summary back"])
+    expect(harness.prompts).toEqual([])
     expect(harness.notices.at(-1)?.title).toBe("Prompt scheduled")
-    await harness.commands.get("legacy-wait")?.run("2hours send it")
-    expect(harness.calls.at(-1)?.method).toBe("schedule")
+    await harness.commands.get("legacy-wait")?.run("2hours  send the summary back")
+    expect(harness.calls.at(-1)).toBe("schedule:ses-current:2hours:send the summary back")
     await harness.commands.get("legacy-wait-list")?.run()
-    expect(harness.opened).toEqual([{ id: "ses-current", serverId: "server-b" }])
+    expect(harness.opened.at(-1)).toBe("opencode2-waits:main")
     await harness.commands.get("legacy-wait-cancel")?.run("w123")
-    expect(harness.calls.at(-1)?.input).toEqual({ sessionID: "ses-current", id: "w123" })
+    expect(harness.calls.at(-1)).toBe("cancel:ses-current:w123")
   })
 
-  test("shows validation and no-session toasts without RPC", async () => {
+  test("handles invalid and sessionless /wait without making an RPC call", async () => {
     const harness = commandHarness()
     await harness.commands.get("wait")?.run("2hours")
     expect(harness.calls).toEqual([])
     expect(harness.notices.at(-1)?.title).toBe("Add a delay and prompt")
+
+    harness.setSession()
     await harness.commands.get("wait")?.run("2hours do it")
-    expect(harness.notices.at(-1)?.title).toBe("No session open")
-    await harness.commands.get("list")?.run()
-    expect(harness.notices.at(-1)?.title).toBe("No session open")
-    await harness.commands.get("cancel")?.run("w1")
+    expect(harness.calls).toEqual([])
     expect(harness.notices.at(-1)?.title).toBe("No session open")
   })
 
-  test("cancels by ID/all and reports false, errors, and typed RPC failures", async () => {
+  test("runs /wait-cancel by ID or all and reports RPC errors", async () => {
     const harness = commandHarness()
     harness.setSession("ses-one")
     await harness.commands.get("cancel")?.run("w123")
-    harness.setOutput(false)
-    await harness.commands.get("cancel")?.run("not-found")
-    expect(harness.notices.at(-1)?.title).toBe("No matching scheduled prompt in this session.")
-    harness.setOutput(2)
     await harness.commands.get("cancel")?.run("all")
-    expect(harness.calls.map(({ method }) => method)).toEqual(["cancel", "cancel", "cancelAll"])
-    expect(harness.notices.at(-1)?.title).toBe("2 scheduled prompts cancelled.")
+    expect(harness.calls).toEqual(["cancel:ses-one:w123", "cancelAll:ses-one"])
+    expect(harness.notices.map(({ title }) => title)).toEqual([
+      "Scheduled prompt cancelled.",
+      "2 scheduled prompts cancelled.",
+    ])
 
-    harness.fail(new Error("server rejected cancel"))
+    harness.failCancel()
     await harness.commands.get("cancel")?.run("w123")
     expect(harness.notices.at(-1)?.title).toBe("Could not cancel scheduled prompt")
     expect(harness.notices.at(-1)?.description).toBe("server rejected cancel")
-    harness.fail({ type: "invalid_duration", message: 'Invalid duration "soon"', data: {} })
-    await harness.commands.get("wait")?.run("soon retry")
-    expect(harness.notices.at(-1)?.description).toBe('Invalid duration "soon"')
+
+    harness.failSchedule()
+    await harness.commands.get("wait")?.run("1m try again")
+    expect(harness.notices.at(-1)?.title).toBe("Could not schedule prompt")
+    expect(harness.notices.at(-1)?.description).toBe("server rejected schedule")
   })
 
-  test("invalidates old panel completions when session/server changes or panel closes", () => {
+  test("/wait shows the message of a plain-object typed RPC error", async () => {
+    const harness = commandHarness()
+    harness.setSession("ses-typed")
+    harness.failSchedule({
+      type: "invalid_duration",
+      message: 'Invalid duration "soon": expected a number at "soon"',
+      data: { duration: "soon" },
+    })
+    await harness.commands.get("wait")?.run("soon do it")
+    expect(harness.calls).toEqual(["schedule:ses-typed:soon:do it"])
+    expect(harness.notices.at(-1)).toEqual({
+      title: "Could not schedule prompt",
+      description: 'Invalid duration "soon": expected a number at "soon"',
+      variant: "error",
+    })
+
+    harness.failSchedule({ type: "unknown" })
+    await harness.commands.get("wait")?.run("1m retry")
+    expect(harness.notices.at(-1)?.description).toBe("Try again.")
+  })
+
+  test("opens the session panel from /wait-list and explains when no session is open", async () => {
+    const harness = commandHarness()
+    harness.setSession("ses-list")
+    await harness.commands.get("list")?.run()
+    expect(harness.opened).toEqual(["opencode2-waits:main"])
+    harness.setSession()
+    await harness.commands.get("list")?.run()
+    expect(harness.notices.at(-1)?.title).toBe("No session open")
+  })
+
+  test("invalidates completions when panel session changes or unmounts", () => {
     const scope = createSessionScope()
     const first = scope.enter("server-a\nses-a")
     expect(scope.isCurrent("server-a\nses-a", first)).toBe(true)
     const second = scope.enter("server-b\nses-a")
     expect(scope.isCurrent("server-a\nses-a", first)).toBe(false)
     expect(scope.isCurrent("server-b\nses-a", second)).toBe(true)
-    scope.enter("panel-closed")
-    expect(scope.isCurrent("server-b\nses-a", second)).toBe(false)
     scope.dispose()
+    expect(scope.isCurrent("server-b\nses-a", second)).toBe(false)
   })
 })

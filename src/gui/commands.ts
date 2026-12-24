@@ -1,120 +1,133 @@
-import { errorMessage, parseWaitArguments } from "./utils"
+import { Command, type Context, type Command as GuiCommand } from "@opencode/plugin/gui"
+import { WaitsRpc } from "../shared/rpc.ts"
+import { errorMessage, parseWaitArguments } from "./utils.ts"
 
-export type CommandSession = { id: string; serverId: string }
-type Response = { ok: boolean; json?: { output?: unknown }; error?: string }
-type CommandSpec = {
-  id: string
-  title: string
-  section: "session"
-  hidden?: boolean
-  slash?: { name: string; arguments: true }
-  run: (input?: string) => unknown
-}
-
-export type WaitCommandHost = {
-  current: () => CommandSession | undefined
-  rpc: (method: string, input: Record<string, string>, serverId: string) => Promise<Response>
-  open: (session: CommandSession) => void
-  toast: (notice: { title: string; description?: string; variant?: "error" | "success" }) => void
-  changed?: (session: CommandSession) => void
-}
-
-export function registerWaitCommands(
-  add: (command: CommandSpec) => unknown,
-  host: WaitCommandHost,
-): void {
-  const invoke = async (
-    method: string,
-    input: Record<string, string>,
-    success: (output: unknown) => string,
-  ): Promise<void> => {
-    const session = host.current()
-    if (!session) {
-      host.toast({
-        title: "No session open",
-        description: "Open a session before managing scheduled prompts.",
+export function registerWaitCommands(ctx: Context): void {
+  const schedule = async (raw = "") => {
+    const match = parseWaitArguments(raw)
+    if (!match)
+      return void ctx.toast.show({
+        title: "Add a delay and prompt",
+        description: "Use /schedule <duration> <prompt>",
+        variant: "error",
       })
-      return
-    }
+    const session = ctx.sessions.current()
+    if (!session)
+      return void ctx.toast.show({
+        title: "No session open",
+        description: "Open a session before scheduling a prompt.",
+      })
     try {
-      const response = await host.rpc(method, { sessionID: session.id, ...input }, session.serverId)
-      if (!response.ok) throw new Error(response.error || "Try again.")
-      host.toast({ title: success(response.json?.output), variant: "success" })
-      host.changed?.(session)
+      await session.server.client
+        .rpc(WaitsRpc)
+        .schedule({ sessionID: session.id, duration: match.duration, prompt: match.prompt })
+      ctx.toast.show({ title: "Prompt scheduled", variant: "success" })
     } catch (cause) {
-      host.toast({
-        title: `Could not ${method === "schedule" ? "schedule prompt" : "cancel scheduled prompt"}`,
+      ctx.toast.show({
+        title: "Could not schedule prompt",
+        description: errorMessage(cause, "Try again."),
+        variant: "error",
+      })
+    }
+  }
+  const cancel = async (raw = "") => {
+    const argument = raw.trim()
+    if (!argument)
+      return void ctx.toast.show({
+        title: "Add an ID or all",
+        description: "Use /schedule-cancel <id|all>",
+        variant: "error",
+      })
+    const session = ctx.sessions.current()
+    if (!session)
+      return void ctx.toast.show({
+        title: "No session open",
+        description: "Open a session before cancelling scheduled prompts.",
+      })
+    try {
+      const rpc = session.server.client.rpc(WaitsRpc)
+      ctx.toast.show({
+        title:
+          argument === "all"
+            ? `${await rpc.cancelAll({ sessionID: session.id })} scheduled prompts cancelled.`
+            : (await rpc.cancel({ sessionID: session.id, id: argument }))
+              ? "Scheduled prompt cancelled."
+              : "No matching scheduled prompt in this session.",
+      })
+    } catch (cause) {
+      ctx.toast.show({
+        title: "Could not cancel scheduled prompt",
         description: errorMessage(cause, "Try again."),
         variant: "error",
       })
     }
   }
   const open = () => {
-    const session = host.current()
-    if (session) host.open(session)
+    const session = ctx.sessions.current()
+    if (session) ctx.layout.open(`${ctx.id}:main`, session)
     else
-      host.toast({
+      ctx.toast.show({
         title: "No session open",
-        description: "Open a session to view scheduled prompts.",
+        description: "Open a session to view its schedules.",
       })
   }
-  const schedule = (raw = ""): void | Promise<void> => {
-    const parsed = parseWaitArguments(raw)
-    if (!parsed) {
-      host.toast({
-        title: "Add a delay and prompt",
-        description: "Use /schedule <duration> <prompt>",
-        variant: "error",
-      })
-      return
-    }
-    return invoke("schedule", parsed, () => "Prompt scheduled")
-  }
-  const cancel = (raw = ""): void | Promise<void> => {
-    const id = raw.trim()
-    if (!id) {
-      host.toast({
-        title: "Add an ID or all",
-        description: "Use /schedule-cancel <id|all>",
-        variant: "error",
-      })
-      return
-    }
-    return invoke(id === "all" ? "cancelAll" : "cancel", id === "all" ? {} : { id }, (output) =>
-      id === "all"
-        ? `${String(output ?? 0)} scheduled prompts cancelled.`
-        : output
-          ? "Scheduled prompt cancelled."
-          : "No matching scheduled prompt in this session.",
+  ctx.add(
+    Command,
+    (): GuiCommand => ({
+      id: "open",
+      title: ctx.t("command.open"),
+      section: "session",
+      run: open,
+    }),
+  )
+  ctx.add(
+    Command,
+    (): GuiCommand => ({
+      id: "list",
+      title: ctx.t("command.list"),
+      section: "session",
+      slash: { name: "schedule-list", arguments: true },
+      run: open,
+    }),
+  )
+  ctx.add(
+    Command,
+    (): GuiCommand => ({
+      id: "wait",
+      title: ctx.t("command.wait"),
+      description: "Schedule a prompt without sending it now",
+      section: "session",
+      slash: { name: "schedule", arguments: true },
+      run: schedule,
+    }),
+  )
+  ctx.add(
+    Command,
+    (): GuiCommand => ({
+      id: "cancel",
+      title: ctx.t("command.cancel"),
+      description: "Cancel one scheduled prompt by ID, or all scheduled prompts",
+      section: "session",
+      slash: { name: "schedule-cancel", arguments: true },
+      run: cancel,
+    }),
+  )
+
+  for (const [id, name, title, run] of [
+    ["legacy-wait", "wait", "Schedule a prompt (legacy)", schedule],
+    ["legacy-wait-list", "wait-list", "Open scheduled prompts (legacy)", open],
+    ["legacy-wait-cancel", "wait-cancel", "Cancel a scheduled prompt (legacy)", cancel],
+  ] as const) {
+    ctx.add(
+      Command,
+      (): GuiCommand => ({
+        id,
+        title,
+        hidden: true,
+        section: "session",
+        slash: { name, arguments: true },
+        run,
+      }),
     )
   }
-  const addCommand = (
-    id: string,
-    name: string | undefined,
-    title: string,
-    run: (input?: string) => unknown,
-    hidden = false,
-  ) => {
-    add({
-      id,
-      title,
-      hidden,
-      section: "session",
-      ...(name ? { slash: { name, arguments: true } } : {}),
-      run,
-    })
-  }
-  addCommand("open", undefined, "Open Schedules", open)
-  addCommand("list", "schedule-list", "Open scheduled prompts", open)
-  addCommand("wait", "schedule", "Schedule a prompt", schedule)
-  addCommand("cancel", "schedule-cancel", "Cancel a scheduled prompt", cancel)
-  addCommand("legacy-wait", "wait", "Schedule a prompt (legacy)", schedule, true)
-  addCommand("legacy-wait-list", "wait-list", "Open scheduled prompts (legacy)", open, true)
-  addCommand(
-    "legacy-wait-cancel",
-    "wait-cancel",
-    "Cancel a scheduled prompt (legacy)",
-    cancel,
-    true,
-  )
 }
