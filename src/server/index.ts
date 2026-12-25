@@ -1,4 +1,3 @@
-import { watch } from "node:fs"
 import { Plugin } from "@opencode/plugin/effect"
 import { Context, Effect, Layer } from "effect"
 import * as Node from "../shared/node.ts"
@@ -10,6 +9,7 @@ import * as GuiServer from "./gui-server.ts"
 import * as Options from "./options.ts"
 import * as Supervisor from "./supervisor.ts"
 import * as Tools from "./tools.ts"
+import * as Watch from "./watch.ts"
 
 export default Plugin.define({
   id: "opencode2-waits",
@@ -41,16 +41,7 @@ export default Plugin.define({
 
       // The TUI entrypoint creates waits by writing files here; this process
       // owns the timers, so it has to notice them.
-      yield* Effect.acquireRelease(
-        Effect.sync(() => {
-          const watcher = watch(root, { persistent: false }, () => {
-            Effect.runFork(supervisor.sync)
-          })
-          watcher.on("error", () => {})
-          return watcher
-        }).pipe(Effect.catchCause(() => Effect.succeed(undefined))),
-        (watcher) => Effect.sync(() => watcher?.close()),
-      )
+      yield* Watch.watchStore(root, supervisor.sync)
 
       // Register server commands so clients that do not load the TUI half, such as
       // the web and desktop apps, discover them too. Their templates make the
