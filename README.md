@@ -18,6 +18,12 @@ you wait. When the delay elapses, the plugin
 submits the prompt text into the same session as an ordinary user prompt, and
 OpenCode acts on it exactly as if you had typed it yourself.
 
+On the home screen there is no session yet, so `/schedule` creates one for the
+prompt. It does so the way sending the prompt would: at the location the TUI is
+set to, with the model selected in the prompt. The new session gets a tab of
+its own, which opens without taking focus. The prompt later runs in that
+session under what you chose when scheduling.
+
 Previously published as `opencode-waits` and `opencode2-waits`. To migrate,
 replace the old package entry with `opencode-schedule` in `opencode.json(c)`
 and remove any old waits entry from `cli.json`. Do not load both packages.

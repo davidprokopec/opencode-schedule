@@ -34,16 +34,29 @@ export default Plugin.define({
     }
 
     /**
-     * The session a wait belongs to.
+     * The session a new wait belongs to.
      *
      * On the home screen there is no session yet, because OpenCode only
      * creates one when a message is sent — which needs a model call, the very
-     * thing this command exists to avoid. So one is created directly.
+     * thing this command exists to avoid. So one is created directly, the
+     * way sending the prompt now would: at the TUI's location, with the model
+     * selected in the prompt. The wait then runs under what the user chose
+     * when scheduling, not under whatever the window shows when it fires.
      */
-    const targetSession = async (): Promise<string> => {
-      const current = currentSession()
-      if (current !== undefined) return current
-      const created = await ctx.client.session.create({})
+    const newSession = async (): Promise<string> => {
+      const model = ctx.ui.model.current()
+      const created = await ctx.client.session.create({
+        location: ctx.location ?? ctx.data.location.default(),
+        ...(model === undefined
+          ? {}
+          : {
+              model: {
+                providerID: model.providerID,
+                id: model.modelID,
+                ...(model.variant === undefined ? {} : { variant: model.variant }),
+              },
+            }),
+      })
       return created.id
     }
 
@@ -90,7 +103,8 @@ export default Plugin.define({
 
       const now = Date.now()
       try {
-        const session = await targetSession()
+        const open = currentSession()
+        const session = open ?? (await newSession())
         const wait = await run(
           store.create({
             sessionID: session as Wait["sessionID"],
@@ -100,10 +114,16 @@ export default Plugin.define({
             firesAt: now + Duration.toMillis(duration),
           }),
         )
+        // A session made for the wait has no tab yet. Open one without
+        // focusing it, so the wait shows from the start rather than once the
+        // user resumes the session by hand. When the TUI has no tabs, the
+        // toast names the session instead and offers to open it.
+        const tabbed = open !== undefined || ctx.ui.tabs.open(session)
         ctx.ui.toast.show({
           title: "Schedules",
           variant: "success",
           message: `Scheduled ${wait.id} in ${Duration.format(duration)}. Cancel with /schedule-cancel ${wait.id}.`,
+          ...(tabbed ? {} : { sessionID: session }),
         })
       } catch (cause) {
         fail(`Could not save the wait: ${cause instanceof Error ? cause.message : String(cause)}`)
