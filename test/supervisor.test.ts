@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test"
 import { Session } from "@opencode/schema/session"
-import { Duration, Effect, Exit, Layer, Option, Queue, Scope } from "effect"
+import { Deferred, Duration, Effect, Exit, Layer, Option, Queue, Scope } from "effect"
 import { TestClock } from "effect/testing"
 import * as Delivery from "../src/server/delivery.ts"
 import * as Supervisor from "../src/server/supervisor.ts"
@@ -560,5 +560,276 @@ describe("Supervisor schedule (store failure fallback)", () => {
 
     expect(files.size).toBe(0)
     expect(delivery.delivered.map((w) => w.id)).toEqual([wait.id])
+  })
+})
+
+/** Two supervisors over one store, each in its own scope, as when several
+ * plugin instances (one per OpenCode location) watch the same directory. */
+const makePair = Effect.fn(function* (store: Store.Interface, probe: Supervisor.SessionProbe) {
+  const scopeA = yield* Scope.make()
+  const scopeB = yield* Scope.make()
+  const a = yield* Supervisor.make(store, probe).pipe(Effect.provideService(Scope.Scope, scopeA))
+  const b = yield* Supervisor.make(store, probe).pipe(Effect.provideService(Scope.Scope, scopeB))
+  const close = Effect.gen(function* () {
+    yield* Scope.close(scopeA, Exit.succeed(undefined))
+    yield* Scope.close(scopeB, Exit.succeed(undefined))
+  })
+  return { a, b, close }
+})
+
+describe("Supervisor timers that outlive their record", () => {
+  test("stale-timer regression: the timer of a cancelled wait neither claims nor delivers a later wait that reuses the id", async () => {
+    const { fs, files } = makeMemoryFileSystem()
+    const store = Store.make(fs, root)
+    const delivery = makeDelivery()
+    const probe = makeProbe(true)
+    const alice = Session.ID.create()
+    const bob = Session.ID.create()
+
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const { a, b, close } = yield* makePair(store, probe.probe)
+
+        const first = yield* a.schedule({
+          sessionID: alice,
+          prompt: "for alice",
+          duration: Duration.minutes(10),
+        })
+        yield* b.sync
+        // The cancel reaches supervisor `a` only, as an RPC cancel reaches one
+        // plugin instance. `b` keeps a timer for the id, asleep until minute 10.
+        const cancelled = yield* a.cancel(alice, first.id)
+        expect(Option.isSome(cancelled)).toBe(true)
+        yield* b.sync
+
+        // The freed id is the lowest free one, so the next wait takes it.
+        const second = yield* a.schedule({
+          sessionID: bob,
+          prompt: "for bob",
+          duration: Duration.minutes(20),
+        })
+        expect(second.id).toBe(first.id)
+        yield* b.sync
+
+        yield* TestClock.adjust(Duration.minutes(10))
+        yield* settle
+        expect(delivery.delivered).toHaveLength(0)
+        expect(files.has(`${root}/${second.id}.json`)).toBe(true)
+
+        yield* TestClock.adjust(Duration.minutes(10))
+        const delivered = yield* Queue.take(delivery.attempts)
+        expect(delivered.sessionID).toBe(bob)
+        yield* settle
+
+        yield* close
+      }).pipe(Effect.provide(delivery.layer), Effect.provide(TestClock.layer())),
+    )
+
+    expect(delivery.delivered.map((w) => [w.sessionID, w.prompt])).toEqual([[bob, "for bob"]])
+    expect(files.size).toBe(0)
+  })
+
+  test("a stale timer that never sees another sync follows the record now under its id", async () => {
+    const { fs, files } = makeMemoryFileSystem()
+    const store = Store.make(fs, root)
+    const delivery = makeDelivery()
+    const probe = makeProbe(true)
+    const alice = Session.ID.create()
+    const bob = Session.ID.create()
+
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const { a, b, close } = yield* makePair(store, probe.probe)
+
+        const first = yield* a.schedule({
+          sessionID: alice,
+          prompt: "for alice",
+          duration: Duration.minutes(10),
+        })
+        yield* b.sync
+        yield* a.cancel(alice, first.id)
+        const second = yield* a.schedule({
+          sessionID: bob,
+          prompt: "for bob",
+          duration: Duration.minutes(20),
+        })
+        expect(second.id).toBe(first.id)
+
+        yield* TestClock.adjust(Duration.minutes(10))
+        yield* settle
+        expect(delivery.delivered).toHaveLength(0)
+        expect(files.has(`${root}/${second.id}.json`)).toBe(true)
+
+        yield* TestClock.adjust(Duration.minutes(10))
+        yield* Queue.take(delivery.attempts)
+        yield* settle
+
+        yield* close
+      }).pipe(Effect.provide(delivery.layer), Effect.provide(TestClock.layer())),
+    )
+
+    expect(delivery.delivered.map((w) => [w.sessionID, w.prompt])).toEqual([[bob, "for bob"]])
+  })
+
+  test("a timer whose record was cancelled and not reused delivers nothing when it wakes", async () => {
+    const { fs, files } = makeMemoryFileSystem()
+    const store = Store.make(fs, root)
+    const delivery = makeDelivery()
+    const probe = makeProbe(true)
+    const alice = Session.ID.create()
+
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const { a, b, close } = yield* makePair(store, probe.probe)
+
+        const wait = yield* a.schedule({
+          sessionID: alice,
+          prompt: "for alice",
+          duration: Duration.minutes(10),
+        })
+        yield* b.sync
+        yield* a.cancel(alice, wait.id)
+
+        yield* TestClock.adjust(Duration.hours(1))
+        yield* settle
+        expect(yield* Queue.size(probe.calls)).toBe(0)
+
+        yield* close
+      }).pipe(Effect.provide(delivery.layer), Effect.provide(TestClock.layer())),
+    )
+
+    expect(delivery.delivered).toHaveLength(0)
+    expect(files.size).toBe(0)
+  })
+
+  test("a wait created under an id while that id is being delivered is still delivered", async () => {
+    const { fs, files } = makeMemoryFileSystem()
+    const store = Store.make(fs, root)
+    const probe = makeProbe(true)
+    const alice = Session.ID.create()
+    const bob = Session.ID.create()
+
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        // A delivery that stays in flight until the test releases it.
+        const started = Effect.runSync(Queue.unbounded<Wait>())
+        const release = yield* Deferred.make<void>()
+        const delivered: Array<Wait> = []
+        const layer = Layer.succeed(
+          Delivery.Service,
+          Delivery.Service.of({
+            deliver: (wait) =>
+              Queue.offer(started, wait).pipe(
+                Effect.andThen(Deferred.await(release)),
+                Effect.tap(() => Effect.sync(() => delivered.push(wait))),
+                Effect.as(true),
+              ),
+          }),
+        )
+
+        yield* Effect.scoped(
+          Effect.gen(function* () {
+            const supervisor = yield* Supervisor.make(store, probe.probe)
+            const first = yield* supervisor.schedule({
+              sessionID: alice,
+              prompt: "for alice",
+              duration: Duration.minutes(5),
+            })
+
+            yield* TestClock.adjust(Duration.minutes(5))
+            yield* Queue.take(started)
+            expect(files.has(`${root}/${first.id}.json`)).toBe(false)
+
+            // The claim freed the id, so the next wait takes it while the
+            // first one is still being delivered.
+            const second = yield* supervisor.schedule({
+              sessionID: bob,
+              prompt: "for bob",
+              duration: Duration.minutes(5),
+            })
+            expect(second.id).toBe(first.id)
+
+            yield* Deferred.succeed(release, undefined)
+            yield* settle
+            yield* TestClock.adjust(Duration.minutes(5))
+            yield* settle
+
+            expect(delivered.map((w) => w.sessionID)).toEqual([alice, bob])
+          }).pipe(Effect.provide(layer), Effect.provide(TestClock.layer())),
+        )
+      }),
+    )
+
+    expect(files.size).toBe(0)
+  })
+})
+
+describe("Supervisor timers and changed records", () => {
+  test("a reschedule written to the store moves the armed timer", async () => {
+    const { fs, files } = makeMemoryFileSystem()
+    const store = Store.make(fs, root)
+    const delivery = makeDelivery()
+    const probe = makeProbe(true)
+
+    await runScoped(
+      Effect.gen(function* () {
+        const supervisor = yield* Supervisor.make(store, probe.probe)
+        const wait = yield* supervisor.schedule({
+          sessionID: Session.ID.create(),
+          prompt: "ping",
+          duration: Duration.minutes(10),
+        })
+
+        // What the TUI's Reschedule action writes.
+        yield* store.update({ ...wait, duration: Duration.minutes(20), firesAt: minutes(20) })
+        yield* supervisor.sync
+
+        yield* TestClock.adjust(Duration.minutes(10))
+        yield* settle
+        expect(delivery.delivered).toHaveLength(0)
+        expect(files.has(`${root}/${wait.id}.json`)).toBe(true)
+
+        yield* TestClock.adjust(Duration.minutes(10))
+        const delivered = yield* Queue.take(delivery.attempts)
+        expect(delivered.id).toBe(wait.id)
+        expect(delivered.firesAt).toBe(minutes(20))
+        yield* settle
+      }),
+      delivery.layer,
+    )
+
+    expect(delivery.delivered).toHaveLength(1)
+    expect(files.size).toBe(0)
+  })
+
+  test("an edited prompt written to the store is what gets delivered", async () => {
+    const { fs, files } = makeMemoryFileSystem()
+    const store = Store.make(fs, root)
+    const delivery = makeDelivery()
+    const probe = makeProbe(true)
+
+    await runScoped(
+      Effect.gen(function* () {
+        const supervisor = yield* Supervisor.make(store, probe.probe)
+        const wait = yield* supervisor.schedule({
+          sessionID: Session.ID.create(),
+          prompt: "ping",
+          duration: Duration.minutes(10),
+        })
+
+        // What the TUI's Edit action writes.
+        yield* store.update({ ...wait, prompt: "edited" })
+        yield* supervisor.sync
+
+        yield* TestClock.adjust(Duration.minutes(10))
+        const delivered = yield* Queue.take(delivery.attempts)
+        expect(delivered.prompt).toBe("edited")
+        yield* settle
+      }),
+      delivery.layer,
+    )
+
+    expect(delivery.delivered.map((w) => w.prompt)).toEqual(["edited"])
+    expect(files.size).toBe(0)
   })
 })

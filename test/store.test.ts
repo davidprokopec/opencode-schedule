@@ -224,3 +224,42 @@ describe("Store.nextAttempt", () => {
     expect(Store.nextAttempt({ ...baseWait, attempts: 3 }, now)).toBeUndefined()
   })
 })
+
+describe("Store.make read", () => {
+  test("returns the raw record under an id, and undefined once it is gone", async () => {
+    const { fs } = makeMemoryFileSystem()
+    const store = Store.make(fs, root)
+    const created = await run(store.create(makeInput()))
+
+    const contents = await run(store.read(created.id))
+    expect(contents).toBeDefined()
+    expect(Store.parse(contents ?? "")?.id).toBe(created.id)
+
+    await run(store.remove(created.id))
+    expect(await run(store.read(created.id))).toBeUndefined()
+  })
+})
+
+describe("Store.equals", () => {
+  const wait: Wait = {
+    ...makeInput(),
+    id: "w1",
+    attempts: 0,
+  }
+
+  test("waits with the same record are equal", () => {
+    expect(Store.equals(wait, { ...wait })).toBe(true)
+  })
+
+  test.each([
+    ["id", { id: "w2" }],
+    ["sessionID", { sessionID: Session.ID.create() }],
+    ["prompt", { prompt: "changed" }],
+    ["duration", { duration: Duration.hours(1) }],
+    ["createdAt", { createdAt: wait.createdAt + 1 }],
+    ["firesAt", { firesAt: wait.firesAt + 1 }],
+    ["attempts", { attempts: 1 }],
+  ])("a different %s makes them unequal", (_field, patch) => {
+    expect(Store.equals(wait, { ...wait, ...patch })).toBe(false)
+  })
+})

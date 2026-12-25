@@ -85,6 +85,27 @@ export const parse = (contents: string): Wait | undefined => {
   }
 }
 
+/**
+ * Whether two waits describe the same record: same id and same contents.
+ *
+ * Ids are reused, so an id alone does not identify a wait. Timers compare
+ * whole records to tell the wait they were armed with from a later one
+ * written under the same id, and from an edit of that wait.
+ */
+export const equals = (left: Wait, right: Wait): boolean => {
+  const a = toRecord(left)
+  const b = toRecord(right)
+  return (
+    a.id === b.id &&
+    a.sessionID === b.sessionID &&
+    a.prompt === b.prompt &&
+    a.durationMs === b.durationMs &&
+    a.createdAt === b.createdAt &&
+    a.firesAt === b.firesAt &&
+    a.attempts === b.attempts
+  )
+}
+
 export const fileName = (id: WaitID): string => `${id}.json`
 
 /** `w1`, `w2`, ... stay short enough to retype into `/wait-cancel`. */
@@ -137,6 +158,8 @@ export interface FileSystem {
 
 export interface Interface {
   readonly list: Effect.Effect<ReadonlyArray<Wait>, StoreError>
+  /** The raw record stored under an id, or `undefined` when there is none. */
+  readonly read: (id: WaitID) => Effect.Effect<string | undefined>
   readonly create: (input: Omit<Wait, "id" | "attempts">) => Effect.Effect<Wait, StoreError>
   readonly update: (wait: Wait) => Effect.Effect<void, StoreError>
   readonly remove: (id: WaitID) => Effect.Effect<void, StoreError>
@@ -188,6 +211,13 @@ export const make = (fs: FileSystem, root: string): Interface => {
       }
       return waits.sort((left, right) => left.firesAt - right.firesAt)
     }),
+
+    // A record that cannot be read counts as absent, as it does in `list`.
+    read: (id) =>
+      Effect.tryPromise({
+        try: () => fs.readFile(path(id)),
+        catch: fail("readFile", path(id)),
+      }).pipe(Effect.orElseSucceed(() => undefined)),
 
     create: Effect.fn("Store.create")(function* (input: Omit<Wait, "id" | "attempts">) {
       yield* ensureRoot

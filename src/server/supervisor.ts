@@ -21,7 +21,8 @@ export interface Interface {
    * Arms every wait already on disk.
    *
    * Called on startup, and again whenever the store directory changes, so a
-   * wait created by the TUI entrypoint is picked up by this process.
+   * wait created by the TUI entrypoint is picked up by this process, and an
+   * edit to an armed wait replaces its timer.
    */
   readonly sync: Effect.Effect<void>
 }
@@ -38,8 +39,15 @@ const byFiringOrder = (waits: Iterable<Wait>): ReadonlyArray<Wait> =>
  * Owns the timers for every pending wait.
  *
  * The store on disk is the source of truth; this process holds one fiber per
- * wait purely to sleep until it is due. Anything already overdue — because
+ * wait id purely to sleep until it is due. Anything already overdue — because
  * OpenCode was not running when it matured — fires immediately.
+ *
+ * A timer can outlive its record. OpenCode loads the plugin once per
+ * location, so several supervisors watch one store and a cancel reaches only
+ * one of them. The others keep a timer for the cancelled wait, and the freed
+ * id goes to the next wait created. So a timer never acts on the wait it was
+ * armed with: when it wakes it reads the record under its id and follows
+ * whatever is there.
  */
 export const make = (
   store: Store.Interface,
@@ -48,12 +56,33 @@ export const make = (
   Effect.gen(function* () {
     const delivery = yield* Delivery.Service
     const fibers = yield* FiberMap.make<WaitID>()
-    // Ids currently armed in this process, so `sync` is idempotent and can be
-    // called on every filesystem event without duplicating timers.
-    const armed = yield* Ref.make(new Set<WaitID>())
+    // The wait each armed timer follows, by id, so `sync` is idempotent and
+    // can run on every filesystem event without duplicating timers. A record
+    // that differs from the armed wait, an edit or a new wait on a reused id,
+    // replaces the timer.
+    const armed = yield* Ref.make(new Map<WaitID, Wait>())
+    // Ids being delivered right now. Their timer is left alone until that is
+    // over, so a concurrent `sync` can never cut a delivery short.
+    const firing = new Set<WaitID>()
 
-    const forget = (id: WaitID) =>
-      Ref.update(armed, (ids) => new Set([...ids].filter((x) => x !== id)))
+    const setArmed = (wait: Wait) => Ref.update(armed, (waits) => new Map(waits).set(wait.id, wait))
+
+    /** Forgets `wait`, unless a different wait has since been armed under its id. */
+    const forget = (wait: Wait) =>
+      Ref.update(armed, (waits) => {
+        if (waits.get(wait.id) !== wait) return waits
+        const next = new Map(waits)
+        next.delete(wait.id)
+        return next
+      })
+
+    const forgetID = (id: WaitID) =>
+      Ref.update(armed, (waits) => {
+        if (!waits.has(id)) return waits
+        const next = new Map(waits)
+        next.delete(id)
+        return next
+      })
 
     const logStoreFailure = (operation: string) => (error: Store.StoreError) =>
       Effect.logError(`opencode-schedule: ${operation}: ${error.display}`)
@@ -92,11 +121,33 @@ export const make = (
             ),
           )
 
-    /** Runs when a wait matures: deliver, then settle or re-arm with backoff. */
-    const fire = (wait: Wait) =>
+    /** What lives under an id right now. */
+    type Current =
+      | { readonly kind: "record"; readonly wait: Wait }
+      | { readonly kind: "missing" }
+      | { readonly kind: "unreadable" }
+
+    const current = (id: WaitID): Effect.Effect<Current> =>
+      store.read(id).pipe(
+        Effect.map((contents) => {
+          if (contents === undefined) return { kind: "missing" } as const
+          const wait = Store.parse(contents)
+          return wait === undefined
+            ? ({ kind: "unreadable" } as const)
+            : ({ kind: "record", wait } as const)
+        }),
+      )
+
+    /**
+     * Delivers a wait that is due.
+     *
+     * Returns the re-armed attempt to follow when the prompt could not be
+     * submitted, and `None` when nothing is left to do for the id.
+     */
+    const fire = (wait: Wait): Effect.Effect<Option.Option<Wait>> =>
       Effect.gen(function* () {
         const owned = yield* claim(wait)
-        if (!owned) return
+        if (!owned) return Option.none<Wait>()
 
         const alive = yield* probe.exists(wait.sessionID)
         if (!alive) {
@@ -104,11 +155,11 @@ export const make = (
           yield* Effect.logInfo(
             `opencode-schedule: dropping ${wait.id}, session ${wait.sessionID} is gone`,
           )
-          return
+          return Option.none<Wait>()
         }
 
         const delivered = yield* delivery.deliver(wait)
-        if (delivered) return
+        if (delivered) return Option.none<Wait>()
 
         const now = yield* Clock.currentTimeMillis
         const retry = Store.nextAttempt(wait, now)
@@ -116,39 +167,74 @@ export const make = (
           yield* Effect.logError(
             `opencode-schedule: giving up on ${wait.id} after ${wait.attempts} attempts`,
           )
-          return
+          return Option.none<Wait>()
         }
 
         yield* Effect.logWarning(
           `opencode-schedule: delivery of ${wait.id} failed, re-arming attempt ${retry.attempts}`,
         )
         yield* store.update(retry).pipe(Effect.catch(logStoreFailure("could not re-arm wait")))
-        yield* forget(wait.id)
-        yield* arm(retry)
+        return Option.some(retry)
+      })
+
+    /**
+     * Sleeps until a wait is due, makes sure its record still says so, and
+     * fires it. A record that changed under the id is followed instead, and
+     * a failed delivery keeps the same timer for the re-armed attempt.
+     */
+    const timer = (armedWait: Wait): Effect.Effect<void> =>
+      Effect.gen(function* () {
+        let wait = armedWait
+        for (;;) {
+          const now = yield* Clock.currentTimeMillis
+          // Negative delays fire immediately, which is what we want for a wait
+          // that matured while OpenCode was not running.
+          if (wait.firesAt < now) {
+            yield* Effect.logInfo(`opencode-schedule: ${wait.id} is overdue, firing now`)
+          }
+          yield* Effect.sleep(Duration.millis(Math.max(0, wait.firesAt - now)))
+
+          // An unpersisted wait has no record; only this process knows about it.
+          if (!wait.id.startsWith("mem-")) {
+            const state = yield* current(wait.id)
+            if (state.kind === "missing") {
+              yield* Effect.logInfo(`opencode-schedule: ${wait.id} is no longer pending`)
+              return
+            }
+            if (state.kind === "record" && !Store.equals(state.wait, wait)) {
+              wait = state.wait
+              yield* setArmed(wait)
+              continue
+            }
+          }
+
+          firing.add(wait.id)
+          const retry = yield* fire(wait).pipe(
+            Effect.tap((next) => (Option.isSome(next) ? setArmed(next.value) : Effect.void)),
+            Effect.ensuring(Effect.sync(() => firing.delete(wait.id))),
+          )
+          if (Option.isSome(retry)) {
+            wait = retry.value
+            continue
+          }
+
+          // The id is free again as soon as the wait is claimed, so a later
+          // wait may already sit under it. `arm` leaves a firing id alone,
+          // so pick that wait up here rather than wait for the next `sync`.
+          const next = wait.id.startsWith("mem-") ? undefined : yield* current(wait.id)
+          if (next?.kind !== "record") return
+          wait = next.wait
+          yield* setArmed(wait)
+        }
       })
 
     const arm = (wait: Wait): Effect.Effect<void> =>
       Effect.gen(function* () {
-        const already = yield* Ref.get(armed)
-        if (already.has(wait.id)) return
-        yield* Ref.update(armed, (ids) => new Set(ids).add(wait.id))
-
-        const now = yield* Clock.currentTimeMillis
-        // Negative delays fire immediately, which is what we want for a wait
-        // that matured while OpenCode was not running.
-        const delay = Math.max(0, wait.firesAt - now)
-        if (delay > 0 && wait.firesAt < now) {
-          yield* Effect.logInfo(`opencode-schedule: ${wait.id} is overdue, firing now`)
-        }
-
-        yield* FiberMap.run(
-          fibers,
-          wait.id,
-          Effect.sleep(Duration.millis(delay)).pipe(
-            Effect.andThen(fire(wait)),
-            Effect.ensuring(forget(wait.id)),
-          ),
-        )
+        if (firing.has(wait.id)) return
+        const armedWait = (yield* Ref.get(armed)).get(wait.id)
+        if (armedWait !== undefined && Store.equals(armedWait, wait)) return
+        yield* setArmed(wait)
+        yield* FiberMap.run(fibers, wait.id, timer(wait).pipe(Effect.ensuring(forget(wait))))
       })
 
     const sync = Effect.gen(function* () {
@@ -169,7 +255,7 @@ export const make = (
       // Only report a cancellation when this call actually owned the wait: a
       // fire racing it may already have taken and delivered the record.
       const owned = yield* claim(wait)
-      yield* forget(id)
+      yield* forgetID(id)
       return owned ? Option.some(wait) : Option.none<Wait>()
     })
 
